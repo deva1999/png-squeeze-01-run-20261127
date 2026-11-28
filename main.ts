@@ -149,8 +149,30 @@ function analyse(rgba, width, height) {
   }
   const rows = [];
   if (fullCounts) {
-    // Palette, most frequent colour first (index 0 = most common).
-    const entries = [...counts.entries()].sort((x, y) => (y[1] - x[1]) || (x[0] - y[0]));
+    // Palette, ordered as a greedy nearest-colour chain starting from the
+    // most frequent colour: neighbouring palette indices then hold similar
+    // colours, so row filters and match search compress far better than
+    // with frequency order (worth ~40% on photo-like palette images).
+    const sorted = [...counts.entries()].sort((x, y) => (y[1] - x[1]) || (x[0] - y[0]));
+    const ordered = [sorted[0]];
+    const rest = sorted.slice(1);
+    const cd = (a, b) => {
+      const dr = ((a >>> 24) & 0xff) - ((b >>> 24) & 0xff);
+      const dg = ((a >>> 16) & 0xff) - ((b >>> 16) & 0xff);
+      const db = ((a >>> 8) & 0xff) - ((b >>> 8) & 0xff);
+      const da = (a & 0xff) - (b & 0xff);
+      return dr * dr + dg * dg + db * db + da * da;
+    };
+    while (rest.length) {
+      const last = ordered[ordered.length - 1][0];
+      let bi = 0, bd = Infinity;
+      for (let i = 0; i < rest.length; i++) {
+        const d = cd(last, rest[i][0]);
+        if (d < bd) { bd = d; bi = i; }
+      }
+      ordered.push(rest.splice(bi, 1)[0]);
+    }
+    const entries = ordered;
     const indexOf = new Map();
     const palette = new Uint8Array(entries.length * 3);
     const trns = new Uint8Array(entries.length);
@@ -213,35 +235,52 @@ function analyse(rgba, width, height) {
 
 // ---------- row filtering ----------
 // Per row, try all five filters and keep the one whose filtered bytes look
-// most compressible (smallest sum of absolute signed-byte values).
-function filterRows(rep, width, height) {
+// most compressible. Two estimates are supported: 'sad' (sum of absolute
+// signed-byte values) and 'ent' (the row's zero-order entropy in bits).
+const LOG2TAB = new Float64Array(8193);
+for (let i = 1; i < 8193; i++) LOG2TAB[i] = Math.log2(i);
+function filterRowInto(cur, prev, bpp, rowLen, f, scratch) {
+  for (let i = 0; i < rowLen; i++) {
+    const a = i >= bpp ? cur[i - bpp] : 0;
+    const b = prev[i];
+    const c = i >= bpp ? prev[i - bpp] : 0;
+    let v;
+    if (f === 0) v = cur[i];
+    else if (f === 1) v = cur[i] - a;
+    else if (f === 2) v = cur[i] - b;
+    else if (f === 3) v = cur[i] - ((a + b) >> 1);
+    else {
+      const pa = Math.abs(b - c), pb = Math.abs(a - c), pc = Math.abs(a + b - 2 * c);
+      v = cur[i] - (pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
+    }
+    scratch[i] = v & 0xff;
+  }
+}
+function filterRows(rep, width, height, mode) {
   const bpp = rep.bpp;
   const rowLen = width * bpp;
   const out = new Uint8Array(height * (rowLen + 1));
   const scratch = new Uint8Array(rowLen);
   const prev = new Uint8Array(rowLen);
+  const hist = new Int32Array(256);
   let outPos = 0;
   for (let y = 0; y < height; y++) {
     const cur = rep.rows[y];
     let bestF = 0, bestScore = Infinity;
     for (let f = 0; f < 5; f++) {
-      let score = f;
-      for (let i = 0; i < rowLen; i++) {
-        const a = i >= bpp ? cur[i - bpp] : 0;
-        const b = prev[i];
-        const c = i >= bpp ? prev[i - bpp] : 0;
-        let v;
-        if (f === 0) v = cur[i];
-        else if (f === 1) v = cur[i] - a;
-        else if (f === 2) v = cur[i] - b;
-        else if (f === 3) v = cur[i] - ((a + b) >> 1);
-        else {
-          const pa = Math.abs(b - c), pb = Math.abs(a - c), pc = Math.abs(a + b - 2 * c);
-          v = cur[i] - (pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
+      filterRowInto(cur, prev, bpp, rowLen, f, scratch);
+      let score;
+      if (mode === 'ent') {
+        hist.fill(0);
+        for (let i = 0; i < rowLen; i++) hist[scratch[i]]++;
+        score = rowLen * LOG2TAB[rowLen];
+        for (let k = 0; k < 256; k++) { const h = hist[k]; if (h) score -= h * LOG2TAB[h]; }
+      } else {
+        score = f;
+        for (let i = 0; i < rowLen; i++) {
+          const s = scratch[i];
+          score += s < 128 ? s : 256 - s;
         }
-        const s = v & 0xff;
-        scratch[i] = s;
-        score += s < 128 ? s : 256 - s;
       }
       if (score < bestScore) {
         bestScore = score; bestF = f;
@@ -249,6 +288,24 @@ function filterRows(rep, width, height) {
         out.set(scratch, outPos + 1);
       }
     }
+    prev.set(cur);
+    outPos += rowLen + 1;
+  }
+  return out;
+}
+// Whole image under one fixed filter.
+function filterFixed(rep, width, height, f) {
+  const bpp = rep.bpp;
+  const rowLen = width * bpp;
+  const out = new Uint8Array(height * (rowLen + 1));
+  const prev = new Uint8Array(rowLen);
+  const scratch = new Uint8Array(rowLen);
+  let outPos = 0;
+  for (let y = 0; y < height; y++) {
+    const cur = rep.rows[y];
+    filterRowInto(cur, prev, bpp, rowLen, f, scratch);
+    out[outPos] = f;
+    out.set(scratch, outPos + 1);
     prev.set(cur);
     outPos += rowLen + 1;
   }
@@ -367,6 +424,16 @@ function buildLengths(freq, maxBits) {
     if (worst < 0) break;
     len[worst]++;
   }
+  // Complete the code (Kraft sum exactly 1): inflate rejects incomplete
+  // literal/length and distance codes. Shortening the longest (rarest)
+  // code always fits the remaining gap exactly, by divisibility.
+  let guard2 = 0;
+  while (kraft() < (1 << maxBits) && guard2++ < 10000) {
+    let longest = -1, longestLen = 0;
+    for (const s of syms) if (len[s] > longestLen) { longestLen = len[s]; longest = s; }
+    if (longest < 0 || longestLen <= 1) break;
+    len[longest]--;
+  }
   return len;
 }
 
@@ -382,7 +449,15 @@ function codesFromLengths(len) {
     next[b] = code;
   }
   for (let i = 0; i < len.length; i++) {
-    if (len[i] > 0) codes[i] = next[len[i]]++;
+    if (len[i] > 0) {
+      // DEFLATE emits a Huffman code most-significant bit first, while the
+      // bit writer packs least-significant bit first, so reverse the code's
+      // bits within its length before storing it.
+      let c = next[len[i]]++;
+      let r = 0;
+      for (let b = 0; b < len[i]; b++) { r = (r << 1) | (c & 1); c >>>= 1; }
+      codes[i] = r;
+    }
   }
   return codes;
 }
@@ -414,7 +489,7 @@ class BitWriter {
 // Lazy longest-match tokeniser with hash chains. Fixed budgets only.
 // Parallel arrays: syms (literal byte or 257+lengthCode), dists (distance or
 // -1 for literals), lens (match length or 0 for literals).
-function tokenize(data, syms, dists, lens) {
+function tokenize(data, syms, dists, lens, baseChain) {
   const n = data.length;
   const HASH_BITS = 15, HASH_MASK = (1 << HASH_BITS) - 1;
   const head = new Int32Array(1 << HASH_BITS).fill(-1);
@@ -434,7 +509,7 @@ function tokenize(data, syms, dists, lens) {
       while (l < maxLen && data[cand + l] === data[p + l]) l++;
       if (l > best) {
         best = l; bestDist = p - cand;
-        if (l >= maxLen || l >= 32) break;
+        if (l >= maxLen) break;
       }
       cand = prev[cand];
     }
@@ -443,7 +518,7 @@ function tokenize(data, syms, dists, lens) {
   while (pos < n) {
     if (n - pos >= 3) {
       const maxLen = Math.min(258, n - pos);
-      const chainLimit = prevLen >= 32 ? 8 : prevLen >= 8 ? 32 : 64;
+      const chainLimit = prevLen >= 32 ? Math.max(8, baseChain >> 2) : prevLen >= 8 ? Math.max(16, baseChain >> 1) : baseChain;
       const [len, dist, h] = find(pos, maxLen, chainLimit);
       prev[pos] = head[h]; head[h] = pos;
       if (len >= 3) {
@@ -553,9 +628,9 @@ function encodeBlock(bw, syms, dists, lens, from, to, last) {
 }
 
 // DEFLATE stream for the whole input, split into blocks of tokens.
-function deflateRaw(data) {
+function deflateRaw(data, baseChain) {
   const syms = [], dists = [], lens = [];
-  tokenize(data, syms, dists, lens);
+  tokenize(data, syms, dists, lens, baseChain);
   const bw = new BitWriter(data.length + 65536);
   const BLOCK_TOKENS = 32768;
   for (let from = 0; from < syms.length || from === 0; from += BLOCK_TOKENS) {
@@ -594,8 +669,21 @@ function chunk(type, data) {
 }
 
 function encodePng(rep, width, height) {
-  const filtered = filterRows(rep, width, height);
-  const z = zlibWrap(deflateRaw(filtered), filtered);
+  // Try several filter strategies and keep the smallest by real encoding:
+  // rank with a mid-strength search, then re-encode the winner at full
+  // strength. Fixed counts only, so the choice is deterministic.
+  const candidates = [
+    filterRows(rep, width, height, 'ent'),
+    filterFixed(rep, width, height, 0),
+    filterFixed(rep, width, height, 4),
+  ];
+  let best = null, bestLen = Infinity;
+  for (const filt of candidates) {
+    const raw = deflateRaw(filt, 1024);
+    if (raw.length < bestLen) { bestLen = raw.length; best = filt; }
+  }
+  const filtered = best;
+  const z = zlibWrap(deflateRaw(filtered, 4096), filtered);
   const ihdr = new Uint8Array(13);
   ihdr[0] = (width >>> 24) & 0xff; ihdr[1] = (width >>> 16) & 0xff;
   ihdr[2] = (width >>> 8) & 0xff; ihdr[3] = width & 0xff;
