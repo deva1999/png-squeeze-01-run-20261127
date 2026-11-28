@@ -677,6 +677,17 @@ function encodePng(rep, width, height) {
     filterFixed(rep, width, height, 0),
     filterFixed(rep, width, height, 4),
   ];
+  // Cheaply rank the remaining fixed filters and promote the best one into
+  // the main ranking: a fixed filter occasionally wins outright (e.g. Up on
+  // photo-like palette images), and the cheap rank only decides among
+  // filtered data, where it is reliable.
+  let extraBest = null, extraLen = Infinity;
+  for (const f of [1, 2, 3]) {
+    const filt = filterFixed(rep, width, height, f);
+    const raw = deflateRaw(filt, 128);
+    if (raw.length < extraLen) { extraLen = raw.length; extraBest = filt; }
+  }
+  candidates.push(extraBest);
   let best = null, bestLen = Infinity;
   for (const filt of candidates) {
     const raw = deflateRaw(filt, 1024);
