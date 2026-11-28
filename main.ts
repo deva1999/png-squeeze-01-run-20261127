@@ -195,7 +195,48 @@ function analyse(rgba, width, height) {
       }
       rows.push(row);
     }
-    return { colorType: 3, bpp: 1, palette, trns: needTrns ? trns : null, rows };
+    const rep = { colorType: 3, bpp: 1, palette, trns: needTrns ? trns : null, rows };
+    // Alternative representations, ranked cheaply by the caller:
+    // (a) frequency-order palette (same colours, plain frequency index
+    // order) — the greedy chain is usually better, but not always;
+    // (b) plain grey rows when the image is grey — same byte count as
+    // palette indices, no PLTE chunk, and filters see real luminance.
+    const alts = [];
+    const indexOfF = new Map();
+    const paletteF = new Uint8Array(entries.length * 3);
+    const trnsF = new Uint8Array(entries.length);
+    let needTrnsF = false;
+    for (let k = 0; k < sorted.length; k++) {
+      const key = sorted[k][0];
+      indexOfF.set(key, k);
+      paletteF[k * 3] = (key >>> 24) & 0xff;
+      paletteF[k * 3 + 1] = (key >>> 16) & 0xff;
+      paletteF[k * 3 + 2] = (key >>> 8) & 0xff;
+      trnsF[k] = key & 0xff;
+      if (trnsF[k] !== 255) needTrnsF = true;
+    }
+    const rowsF = [];
+    for (let y = 0; y < height; y++) {
+      const row = new Uint8Array(width);
+      for (let x = 0; x < width; x++) {
+        const i = (y * width + x) * 4;
+        const key = ((rgba[i] << 24) | (rgba[i + 1] << 16) | (rgba[i + 2] << 8) | rgba[i + 3]) >>> 0;
+        row[x] = indexOfF.get(key);
+      }
+      rowsF.push(row);
+    }
+    alts.push({ colorType: 3, bpp: 1, palette: paletteF, trns: needTrnsF ? trnsF : null, rows: rowsF });
+    if (grey) {
+      const rowsG = [];
+      for (let y = 0; y < height; y++) {
+        const row = new Uint8Array(width);
+        for (let x = 0; x < width; x++) row[x] = rgba[(y * width + x) * 4];
+        rowsG.push(row);
+      }
+      alts.push({ colorType: 0, bpp: 1, palette: null, trns: null, rows: rowsG });
+    }
+    rep.alts = alts;
+    return rep;
   }
   if (grey && opaque) {
     for (let y = 0; y < height; y++) {
@@ -690,7 +731,7 @@ function encodePng(rep, width, height) {
   candidates.push(extraBest);
   let best = null, bestLen = Infinity;
   for (const filt of candidates) {
-    const raw = deflateRaw(filt, 1024);
+    const raw = deflateRaw(filt, 128);
     if (raw.length < bestLen) { bestLen = raw.length; best = filt; }
   }
   const filtered = best;
@@ -727,7 +768,16 @@ for (const id of readdirSync(I).sort()) {
     const input = readFileSync(inPath);
     const image = decodePng(new Uint8Array(input));
     const rep = analyse(image.rgba, image.width, image.height);
-    const encoded = encodePng(rep, image.width, image.height);
+    let bestRep = rep;
+    if (rep.alts) {
+      let bestScore = Infinity;
+      for (const cand of [rep, ...rep.alts]) {
+        const filt = filterRows(cand, image.width, image.height, 'ent');
+        const s = deflateRaw(filt, 128).length;
+        if (s < bestScore) { bestScore = s; bestRep = cand; }
+      }
+    }
+    const encoded = encodePng(bestRep, image.width, image.height);
     // Self-check: decode what we wrote and compare every pixel channel.
     const back = decodePng(encoded);
     let ok = back.width === image.width && back.height === image.height;
